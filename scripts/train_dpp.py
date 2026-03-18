@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 
@@ -129,6 +130,7 @@ def run_validation(
     sum_f = 0.0
     sum_r = 0.0
     sum_p = 0.0
+    sum_gamma_eff = 0.0
     sum_ssim_like = 0.0
     with torch.no_grad():
         for i, batch in enumerate(loader):
@@ -144,27 +146,29 @@ def run_validation(
                 codec_out = codec(pre_y, qp=qp, mode="intra")
             else:
                 codec_out = codec(pre_y, previous=pre_prev_y, qp=qp, mode="inter")
+            gamma_effective = float(gamma)
             loss_f = fidelity_loss(
                 cur_y,
-                codec_out.reconstructed,
+                pre_y,
                 alpha=fidelity_alpha,
                 beta=fidelity_beta,
                 metric=fidelity_metric,
             )
             loss_r = codec_out.entropy.rate_loss
-            if perceptual is not None and gamma != 0.0:
+            if perceptual is not None and gamma_effective != 0.0:
                 cur_rgb = batch["cur_rgb"].to(device)
                 recon_rgb = replace_luma(cur_rgb, codec_out.reconstructed)
                 perceptual_mos = perceptual(recon_rgb).mos
                 loss_p = perceptual_loss(perceptual_mos)
             else:
                 loss_p = torch.zeros((), device=device)
-            loss = loss_f + gamma * loss_p + lambda_rate * loss_r
+            loss = loss_f + gamma_effective * loss_p + lambda_rate * loss_r
             batch_size = int(cur_y.shape[0])
             sum_total += float(loss.item()) * batch_size
             sum_f += float(loss_f.item()) * batch_size
             sum_r += float(loss_r.item()) * batch_size
             sum_p += float(loss_p.item()) * batch_size
+            sum_gamma_eff += float(gamma_effective) * batch_size
             sum_ssim_like += float((1.0 - loss_f.detach()).item()) * batch_size
             total += batch_size
     if total == 0:
@@ -173,6 +177,7 @@ def run_validation(
             "loss_fidelity": 0.0,
             "loss_rate": 0.0,
             "loss_perceptual": 0.0,
+            "gamma_effective_mean": 0.0,
             "quality_proxy": 0.0,
             "samples": 0.0,
         }
@@ -181,6 +186,7 @@ def run_validation(
         "loss_fidelity": sum_f / total,
         "loss_rate": sum_r / total,
         "loss_perceptual": sum_p / total,
+        "gamma_effective_mean": sum_gamma_eff / total,
         "quality_proxy": sum_ssim_like / total,
         "samples": float(total),
     }
@@ -188,7 +194,7 @@ def run_validation(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--vimeo-root", type=Path, default=Path(r"E:/dataset/vimeo_triplet"))
+    parser.add_argument("--vimeo-root", type=Path, default=Path(r"../dataset/vimeo_triplet"))
     parser.add_argument("--perceptual-ckpt", type=Path, default=None)
     parser.add_argument("--init-checkpoint", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("artifacts/dpp_step_last.pt"))
@@ -199,11 +205,12 @@ def main() -> None:
     parser.add_argument("--val-every", type=int, default=500)
     parser.add_argument("--val-max-batches", type=int, default=0)
     parser.add_argument("--crop-sizes", type=int, nargs="+", default=[192, 256, 384, 512])
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--lambda-rate", type=float, default=None)
     parser.add_argument("--lambda-min", type=float, default=0.001)
     parser.add_argument("--lambda-max", type=float, default=0.01)
     parser.add_argument("--gamma", type=float, default=0.01)
+    parser.add_argument("--gamma-warmup-steps", type=int, default=0)
     parser.add_argument("--fidelity-metric", choices=("ms_ssim", "ssim", "mse", "vmaf", "l1"), default="ms_ssim")
     parser.add_argument("--fidelity-alpha", type=float, default=0.2)
     parser.add_argument("--fidelity-beta", type=float, default=0.8)
@@ -215,6 +222,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--log-path", type=Path, default=None)
     parser.add_argument("--log-every", type=int, default=1)
+    parser.add_argument("--debug-print", action="store_true")
+    parser.add_argument("--debug-window", type=int, default=50)
     args = parser.parse_args()
 
     if args.seed is not None:
@@ -224,10 +233,14 @@ def main() -> None:
             torch.cuda.manual_seed_all(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.lr <= 0.0:
+        raise ValueError("--lr must be > 0")
     if args.lambda_rate is None and args.lambda_min > args.lambda_max:
         raise ValueError("--lambda-min must be <= --lambda-max")
     if not (0.0 <= args.val_ratio < 1.0):
         raise ValueError("--val-ratio must be in [0, 1)")
+    if args.gamma_warmup_steps < 0:
+        raise ValueError("--gamma-warmup-steps must be >= 0")
     if args.batch_size > 1 and len(args.crop_sizes) > 1:
         raise ValueError(
             "When --batch-size > 1, use a single crop size (e.g. --crop-sizes 256)."
@@ -245,14 +258,14 @@ def main() -> None:
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=0,
+        num_workers=32,
         drop_last=True,
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=args.val_batch_size,
         shuffle=False,
-        num_workers=0,
+        num_workers=32,
         drop_last=False,
     )
     if len(loader) == 0:
@@ -273,6 +286,11 @@ def main() -> None:
         optim_params,
         lr=args.lr,
     )
+    scheduler = torch.optim.lr_scheduler.StepLR(
+        optimizer,
+        step_size=20000,
+        gamma=0.1,
+    )
 
     qps = (18, 22, 26, 30, 34, 38, 42)
     if args.log_path is None:
@@ -292,8 +310,16 @@ def main() -> None:
         "perceptual_frozen": bool(
             True if perceptual is None else all(not p.requires_grad for p in perceptual.parameters())
         ),
+        "lr_schedule": {
+            "type": "StepLR",
+            "initial_lr": float(args.lr),
+            "step_size": 20000,
+            "gamma": 0.1,
+        },
         "lambda_strategy": "fixed" if args.lambda_rate is not None else "uniform",
         "lambda_range": [float(args.lambda_min), float(args.lambda_max)],
+        "gamma_target": float(args.gamma),
+        "gamma_warmup_steps": int(args.gamma_warmup_steps),
     }
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     log_fp = log_path.open("w", encoding="utf-8")
@@ -302,6 +328,13 @@ def main() -> None:
 
     step = 0
     val_count = 0
+    debug_window = max(1, int(args.debug_window))
+    recent_total = deque(maxlen=debug_window)
+    recent_f = deque(maxlen=debug_window)
+    recent_r = deque(maxlen=debug_window)
+    recent_p = deque(maxlen=debug_window)
+    per_qp_counts: dict[int, int] = defaultdict(int)
+    per_qp_bpp_sum: dict[int, float] = defaultdict(float)
     progress = tqdm(total=args.steps, desc="dpp")
     try:
         while step < args.steps:
@@ -318,15 +351,21 @@ def main() -> None:
                 else:
                     codec_out = codec(pre_y, previous=pre_prev_y, qp=qp, mode="inter")
                     pred_mode = "inter"
+                cur_step = step + 1
+                if args.gamma_warmup_steps > 0:
+                    gamma_scale = min(1.0, float(cur_step) / float(args.gamma_warmup_steps))
+                    gamma_effective = float(args.gamma) * gamma_scale
+                else:
+                    gamma_effective = float(args.gamma)
                 loss_f = fidelity_loss(
                     cur_y,
-                    codec_out.reconstructed,
+                    pre_y,
                     alpha=args.fidelity_alpha,
                     beta=args.fidelity_beta,
                     metric=args.fidelity_metric,
                 )
                 loss_r = codec_out.entropy.rate_loss
-                if use_perceptual:
+                if use_perceptual and gamma_effective != 0.0:
                     cur_rgb = batch["cur_rgb"].to(device)
                     recon_rgb = replace_luma(cur_rgb, codec_out.reconstructed)
                     perceptual_mos = perceptual(recon_rgb).mos
@@ -336,17 +375,35 @@ def main() -> None:
                     loss_p = torch.zeros((), device=device)
                     perceptual_mos_mean = 0.0
                 lambda_rate = resolve_lambda_rate(args)
-                loss = loss_f + args.gamma * loss_p + lambda_rate * loss_r
+                loss = loss_f + gamma_effective * loss_p + lambda_rate * loss_r
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
+                scheduler.step()
                 step += 1
+                cur_loss_total = float(loss.detach().item())
+                cur_loss_f = float(loss_f.detach().item())
+                cur_loss_r = float(loss_r.detach().item())
+                cur_loss_p = float(loss_p.detach().item())
+                cur_bpp = float(codec_out.entropy.bpp.detach().mean().item())
+                recent_total.append(cur_loss_total)
+                recent_f.append(cur_loss_f)
+                recent_r.append(cur_loss_r)
+                recent_p.append(cur_loss_p)
+                per_qp_counts[int(qp)] += 1
+                per_qp_bpp_sum[int(qp)] += cur_bpp
                 progress.update(1)
                 progress.set_postfix(
-                    loss=float(loss.detach()),
+                    loss=cur_loss_total,
+                    f=cur_loss_f,
+                    r=cur_loss_r,
+                    p=cur_loss_p,
+                    bpp=cur_bpp,
                     qp=qp,
                     mode=pred_mode,
+                    lr=float(optimizer.param_groups[0]["lr"]),
                     perceptual=use_perceptual,
+                    g=gamma_effective,
                 )
 
                 if step % max(1, args.log_every) == 0:
@@ -364,6 +421,9 @@ def main() -> None:
                         "qp": int(qp),
                         "mode": pred_mode,
                         "lambda_rate": float(lambda_rate),
+                        "gamma_target": float(args.gamma),
+                        "gamma_effective": float(gamma_effective),
+                        "lr": float(optimizer.param_groups[0]["lr"]),
                         "loss_total": _as_float(loss),
                         "loss_fidelity": _as_float(loss_f),
                         "loss_rate": _as_float(loss_r),
@@ -401,6 +461,42 @@ def main() -> None:
                     }
                     log_fp.write(json.dumps(record) + "\n")
                     log_fp.flush()
+                    if args.debug_print:
+                        mean_total = sum(recent_total) / len(recent_total)
+                        mean_f = sum(recent_f) / len(recent_f)
+                        mean_r = sum(recent_r) / len(recent_r)
+                        mean_p = sum(recent_p) / len(recent_p)
+                        qp_stats = []
+                        for q in sorted(per_qp_counts):
+                            c = per_qp_counts[q]
+                            qp_stats.append(
+                                f"{q}:n={c},bpp={per_qp_bpp_sum[q] / c:.3f}"
+                            )
+                        tqdm.write(
+                            "dbg step={step} mode={mode} qp={qp} "
+                            "gamma={gamma:.6f} "
+                            "loss(t/f/r/p)={lt:.5f}/{lf:.5f}/{lr_:.5f}/{lp:.5f} "
+                            "win{w}(t/f/r/p)={wt:.5f}/{wf:.5f}/{wr:.5f}/{wp:.5f} "
+                            "bpp={bpp:.5f} qstep={qstep:.2f}\n"
+                            "    qp_hist: {hist}".format(
+                                step=step,
+                                mode=pred_mode,
+                                qp=qp,
+                                gamma=gamma_effective,
+                                lt=cur_loss_total,
+                                lf=cur_loss_f,
+                                lr_=cur_loss_r,
+                                lp=cur_loss_p,
+                                w=debug_window,
+                                wt=mean_total,
+                                wf=mean_f,
+                                wr=mean_r,
+                                wp=mean_p,
+                                bpp=cur_bpp,
+                                qstep=float(codec_out.transform.qstep.detach().mean().item()),
+                                hist=" | ".join(qp_stats),
+                            )
+                        )
 
                 should_validate = (
                     len(val_indices) > 0
@@ -420,6 +516,10 @@ def main() -> None:
                     val_lambda = float(args.lambda_rate) if args.lambda_rate is not None else float(
                         0.5 * (args.lambda_min + args.lambda_max)
                     )
+                    if args.gamma_warmup_steps > 0:
+                        val_gamma = float(args.gamma) * min(1.0, float(step) / float(args.gamma_warmup_steps))
+                    else:
+                        val_gamma = float(args.gamma)
                     metrics = run_validation(
                         preprocessor=preprocessor,
                         codec=codec,
@@ -430,7 +530,7 @@ def main() -> None:
                         fidelity_metric=args.fidelity_metric,
                         fidelity_alpha=args.fidelity_alpha,
                         fidelity_beta=args.fidelity_beta,
-                        gamma=args.gamma,
+                        gamma=val_gamma,
                         lambda_rate=val_lambda,
                         intra_period=args.intra_period,
                         max_batches=max(0, int(args.val_max_batches)),
@@ -441,10 +541,13 @@ def main() -> None:
                         "val_id": int(val_count),
                         "step": int(step),
                         "lambda_rate": float(val_lambda),
+                        "gamma_target": float(args.gamma),
+                        "gamma_effective": float(val_gamma),
                         "loss_total": float(metrics["loss_total"]),
                         "loss_fidelity": float(metrics["loss_fidelity"]),
                         "loss_rate": float(metrics["loss_rate"]),
                         "loss_perceptual": float(metrics["loss_perceptual"]),
+                        "gamma_effective_mean": float(metrics["gamma_effective_mean"]),
                         "quality_proxy": float(metrics["quality_proxy"]),
                         "samples": int(metrics["samples"]),
                     }

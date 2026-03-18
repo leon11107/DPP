@@ -110,6 +110,7 @@ def create_dpp_yuv(
     num_frames: int,
     preprocessor: DPPPreprocessor | None,
     device: torch.device,
+    yuv_limited_range: bool = False,
 ) -> Path:
     if preprocessor is None:
         if output_path != input_path:
@@ -131,8 +132,12 @@ def create_dpp_yuv(
                 .to(device=device, dtype=torch.float32)
                 / 255.0
             )
+            if yuv_limited_range:
+                y = ((y * 255.0 - 16.0) / 219.0).clamp(0.0, 1.0)
             with torch.no_grad():
                 y_dpp = preprocessor(y).clamp(0.0, 1.0)
+            if yuv_limited_range:
+                y_dpp = ((y_dpp * 219.0 + 16.0) / 255.0).clamp(16.0 / 255.0, 235.0 / 255.0)
             y_u8 = (
                 (y_dpp.squeeze(0).squeeze(0).cpu().numpy() * 255.0)
                 .round()
@@ -302,6 +307,11 @@ def main() -> None:
     parser.add_argument("--vmaf-min", type=float, default=40.0)
     parser.add_argument("--vmaf-max", type=float, default=96.0)
     parser.add_argument("--residual-strength", type=float, default=None)
+    parser.add_argument(
+        "--yuv-limited-range",
+        action="store_true",
+        help="Interpret Y plane as studio-range [16,235] for DPP in/out mapping.",
+    )
     parser.add_argument("--keep-intermediates", action="store_true")
     args = parser.parse_args()
 
@@ -318,6 +328,7 @@ def main() -> None:
         num_frames=num_frames,
         preprocessor=preprocessor,
         device=device,
+        yuv_limited_range=args.yuv_limited_range,
     )
 
     resolutions = build_resolutions(args.width, args.height, args.heights)
@@ -491,6 +502,7 @@ def main() -> None:
             "preset": args.preset,
             "tune": args.tune,
             "threads": args.threads,
+            "yuv_limited_range": bool(args.yuv_limited_range),
             "ssim_range": [args.ssim_min, args.ssim_max],
             "vmaf_range": [args.vmaf_min, args.vmaf_max],
             "convex_hull": True,

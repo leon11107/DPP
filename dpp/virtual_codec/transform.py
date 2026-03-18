@@ -101,13 +101,16 @@ class BlockDCTQuantizer(nn.Module):
         inverse_core = self.inverse_core.to(dtype=residual.dtype)
         coeffs = forward_core @ blocks @ forward_core.t()
         quant = coeffs / qstep
-        noisy = quant + torch.empty_like(quant).uniform_(-0.5, 0.5)
-        quantized = noisy
-        dequant = quantized * qstep
+        if self.training:
+            quant_for_entropy = quant + torch.empty_like(quant).uniform_(-0.5, 0.5)
+        else:
+            quant_for_entropy = torch.round(quant)
+        quantized_ste = torch.round(quant) - quant.detach() + quant
+        dequant = quantized_ste * qstep
         recon_blocks = inverse_core @ dequant @ inverse_core.t()
         reconstructed = self._from_blocks(recon_blocks, residual.shape[-2], residual.shape[-1]) / 255.0
         quantized_subbands = self._blocks_to_subbands(
-            quantized,
+            quant_for_entropy,
             residual.shape[-2],
             residual.shape[-1],
         )

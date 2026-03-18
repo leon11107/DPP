@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dpp-chatgpt"
+version = "0.1.0"
+description = "Modular reproduction scaffold for Deep Perceptual Preprocessing"
+readme = "readme.txt"
+requires-python = ">=3.13"
+dependencies = [
+  "numpy",
+  "pandas",
+  "pillow",
+  "scipy",
+  "scikit-image",
+  "torch>=2.10.0",
+  "torchvision>=0.25.0",
+  "tqdm",
+  "vmaf-torch",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
