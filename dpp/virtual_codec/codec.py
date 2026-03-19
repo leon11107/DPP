@@ -24,6 +24,7 @@ class VirtualCodec(nn.Module):
     def __init__(
         self,
         block_size: int = 8,
+        block_sizes: tuple[int, ...] | None = None,
         search_radius: int = 12,
         motion_temperature: float = 8.0,
         motion_hard: bool = True,
@@ -31,14 +32,29 @@ class VirtualCodec(nn.Module):
         motion_bias: float = 0.0,
     ) -> None:
         super().__init__()
-        self.motion = MotionPredictor(
-            block_size=block_size,
-            search_radius=search_radius,
-            temperature=motion_temperature,
-            hard=motion_hard,
-            topk=motion_topk,
-            motion_bias=motion_bias,
+        if block_sizes is None:
+            block_sizes = (int(block_size),)
+        unique_block_sizes = tuple(sorted({int(v) for v in block_sizes}))
+        if len(unique_block_sizes) == 0:
+            raise ValueError("at least one block size is required")
+        if int(block_size) not in unique_block_sizes:
+            raise ValueError("default block_size must be included in block_sizes")
+        self.default_block_size = int(block_size)
+        self.motion_predictors = nn.ModuleDict(
+            {
+                str(bs): MotionPredictor(
+                    block_size=bs,
+                    search_radius=search_radius,
+                    temperature=motion_temperature,
+                    hard=motion_hard,
+                    topk=motion_topk,
+                    motion_bias=motion_bias,
+                )
+                for bs in unique_block_sizes
+            }
         )
+        # Keep `motion` for backward compatibility (logs/tests inspect `codec.motion`).
+        self.motion = self.motion_predictors[str(self.default_block_size)]
         self.transform = BlockDCTQuantizer(block_size=4)
         self.entropy = FactorizedEntropyModel(channels=16)
 
@@ -48,13 +64,23 @@ class VirtualCodec(nn.Module):
         previous: torch.Tensor | None = None,
         qp: torch.Tensor | int = 30,
         mode: str = "inter",
+        block_size: int | None = None,
     ) -> CodecOutput:
+        selected_block_size = self.default_block_size if block_size is None else int(block_size)
+        try:
+            motion_module = self.motion_predictors[str(selected_block_size)]
+        except KeyError as exc:
+            allowed = ", ".join(sorted(self.motion_predictors.keys()))
+            raise ValueError(
+                f"unsupported block_size={selected_block_size}; available: {allowed}"
+            ) from exc
+        self.motion = motion_module
         if mode == "inter":
             if previous is None:
                 raise ValueError("previous frame is required for inter mode")
-            motion = self.motion.forward_inter(current, previous)
+            motion = motion_module.forward_inter(current, previous)
         elif mode == "intra":
-            motion = self.motion.forward_intra(current)
+            motion = motion_module.forward_intra(current)
         else:
             raise ValueError(f"unsupported mode: {mode}")
         transform = self.transform(motion.residual, qp=qp)

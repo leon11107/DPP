@@ -70,8 +70,10 @@ def load_init_checkpoint(
     preprocessor: DPPPreprocessor,
     codec: VirtualCodec,
 ) -> None:
-    if checkpoint is None or not checkpoint.exists():
+    if checkpoint is None:
         return
+    if not checkpoint.exists():
+        raise FileNotFoundError(f"找不到檔案: {checkpoint}")
     state = torch.load(checkpoint, map_location="cpu")
     if "preprocessor" in state:
         preprocessor.load_state_dict(state["preprocessor"], strict=True)
@@ -118,6 +120,7 @@ def run_validation(
     fidelity_beta: float,
     gamma: float,
     lambda_rate: float,
+    block_size: int,
     intra_period: int,
     max_batches: int,
 ) -> dict[str, float]:
@@ -143,9 +146,9 @@ def run_validation(
             qp = qps[i % len(qps)]
             use_intra = intra_period > 0 and ((i + 1) % intra_period == 0)
             if use_intra:
-                codec_out = codec(pre_y, qp=qp, mode="intra")
+                codec_out = codec(pre_y, qp=qp, mode="intra", block_size=block_size)
             else:
-                codec_out = codec(pre_y, previous=pre_prev_y, qp=qp, mode="inter")
+                codec_out = codec(pre_y, previous=pre_prev_y, qp=qp, mode="inter", block_size=block_size)
             gamma_effective = float(gamma)
             loss_f = fidelity_loss(
                 cur_y,
@@ -211,6 +214,8 @@ def main() -> None:
     parser.add_argument("--lambda-max", type=float, default=0.01)
     parser.add_argument("--gamma", type=float, default=0.01)
     parser.add_argument("--gamma-warmup-steps", type=int, default=0)
+    parser.add_argument("--train-block-sizes", type=int, nargs="+", default=[4, 8, 16], choices=[4, 8, 16])
+    parser.add_argument("--val-block-size", type=int, default=8, choices=[4, 8, 16])
     parser.add_argument("--fidelity-metric", choices=("ms_ssim", "ssim", "mse", "vmaf", "l1"), default="ms_ssim")
     parser.add_argument("--fidelity-alpha", type=float, default=0.2)
     parser.add_argument("--fidelity-beta", type=float, default=0.8)
@@ -241,6 +246,8 @@ def main() -> None:
         raise ValueError("--val-ratio must be in [0, 1)")
     if args.gamma_warmup_steps < 0:
         raise ValueError("--gamma-warmup-steps must be >= 0")
+    if len(args.train_block_sizes) == 0:
+        raise ValueError("--train-block-sizes requires at least one value")
     if args.batch_size > 1 and len(args.crop_sizes) > 1:
         raise ValueError(
             "When --batch-size > 1, use a single crop size (e.g. --crop-sizes 256)."
@@ -277,7 +284,11 @@ def main() -> None:
         residual_mode=args.residual_mode,
         residual_strength=args.residual_strength,
     ).to(device)
-    codec = VirtualCodec().to(device)
+    codec_block_sizes = sorted({int(v) for v in args.train_block_sizes} | {int(args.val_block_size)})
+    codec = VirtualCodec(
+        block_size=int(args.val_block_size),
+        block_sizes=tuple(codec_block_sizes),
+    ).to(device)
     load_init_checkpoint(args.init_checkpoint, preprocessor, codec)
     use_perceptual = args.gamma != 0.0
     perceptual = load_perceptual(args.perceptual_ckpt, device) if use_perceptual else None
@@ -320,6 +331,8 @@ def main() -> None:
         "lambda_range": [float(args.lambda_min), float(args.lambda_max)],
         "gamma_target": float(args.gamma),
         "gamma_warmup_steps": int(args.gamma_warmup_steps),
+        "train_block_sizes": [int(v) for v in args.train_block_sizes],
+        "val_block_size": int(args.val_block_size),
     }
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     log_fp = log_path.open("w", encoding="utf-8")
@@ -344,12 +357,13 @@ def main() -> None:
                 pre_y = preprocessor(cur_y)
                 pre_prev_y = preprocessor(prev_y)
                 qp = random.choice(qps)
+                block_size = random.choice(args.train_block_sizes)
                 use_intra = args.intra_period > 0 and ((step + 1) % args.intra_period == 0)
                 if use_intra:
-                    codec_out = codec(pre_y, qp=qp, mode="intra")
+                    codec_out = codec(pre_y, qp=qp, mode="intra", block_size=block_size)
                     pred_mode = "intra"
                 else:
-                    codec_out = codec(pre_y, previous=pre_prev_y, qp=qp, mode="inter")
+                    codec_out = codec(pre_y, previous=pre_prev_y, qp=qp, mode="inter", block_size=block_size)
                     pred_mode = "inter"
                 cur_step = step + 1
                 if args.gamma_warmup_steps > 0:
@@ -399,6 +413,7 @@ def main() -> None:
                     r=cur_loss_r,
                     p=cur_loss_p,
                     bpp=cur_bpp,
+                    bs=int(block_size),
                     qp=qp,
                     mode=pred_mode,
                     lr=float(optimizer.param_groups[0]["lr"]),
@@ -419,6 +434,7 @@ def main() -> None:
                         "type": "step",
                         "step": int(step),
                         "qp": int(qp),
+                        "motion_block_size": int(block_size),
                         "mode": pred_mode,
                         "lambda_rate": float(lambda_rate),
                         "gamma_target": float(args.gamma),
@@ -474,6 +490,7 @@ def main() -> None:
                             )
                         tqdm.write(
                             "dbg step={step} mode={mode} qp={qp} "
+                            "bs={bs} "
                             "gamma={gamma:.6f} "
                             "loss(t/f/r/p)={lt:.5f}/{lf:.5f}/{lr_:.5f}/{lp:.5f} "
                             "win{w}(t/f/r/p)={wt:.5f}/{wf:.5f}/{wr:.5f}/{wp:.5f} "
@@ -482,6 +499,7 @@ def main() -> None:
                                 step=step,
                                 mode=pred_mode,
                                 qp=qp,
+                                bs=int(block_size),
                                 gamma=gamma_effective,
                                 lt=cur_loss_total,
                                 lf=cur_loss_f,
@@ -532,6 +550,7 @@ def main() -> None:
                         fidelity_beta=args.fidelity_beta,
                         gamma=val_gamma,
                         lambda_rate=val_lambda,
+                        block_size=int(args.val_block_size),
                         intra_period=args.intra_period,
                         max_batches=max(0, int(args.val_max_batches)),
                     )
@@ -541,6 +560,7 @@ def main() -> None:
                         "val_id": int(val_count),
                         "step": int(step),
                         "lambda_rate": float(val_lambda),
+                        "motion_block_size": int(args.val_block_size),
                         "gamma_target": float(args.gamma),
                         "gamma_effective": float(val_gamma),
                         "loss_total": float(metrics["loss_total"]),

@@ -28,7 +28,7 @@ fi
   --height 1080 \
   --fps 25 \
   --num-frames 100 \
-  --checkpoint artifacts/dpp_40000_residual_val_20260318_1945.pt \
+  --checkpoint artifacts/dpp_40000_residual_val_20260319_1023.pt \
   --work-dir artifacts/paper42_eval_tests \
   --out-prefix default \
   --crfs 18 22 26 30 34 38 42 \
@@ -37,5 +37,6 @@ fi
   --tune ssim \
   --encoder-threads 1 \
   --jobs 4 \
+  --yuv-limited-range \
   "${EXTRA_ARGS[@]}" \
   "$@"
