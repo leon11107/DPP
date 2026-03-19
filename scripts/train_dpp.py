@@ -152,7 +152,7 @@ def run_validation(
             gamma_effective = float(gamma)
             loss_f = fidelity_loss(
                 cur_y,
-                pre_y,
+                codec_out.reconstructed,
                 alpha=fidelity_alpha,
                 beta=fidelity_beta,
                 metric=fidelity_metric,
@@ -373,7 +373,7 @@ def main() -> None:
                     gamma_effective = float(args.gamma)
                 loss_f = fidelity_loss(
                     cur_y,
-                    pre_y,
+                    codec_out.reconstructed,
                     alpha=args.fidelity_alpha,
                     beta=args.fidelity_beta,
                     metric=args.fidelity_metric,
