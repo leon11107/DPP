@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+import re
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -25,6 +26,48 @@ if str(REPO_ROOT) not in sys.path:
 
 from dpp.models.preprocessor import DPPPreprocessor
 from dpp.utils.metrics import bd_metric, bd_rate
+
+
+def analyze_yuv_range(
+    input_path: Path,
+    width: int,
+    height: int,
+    num_frames: int,
+) -> dict[str, object]:
+    y_size = width * height
+    uv_size = y_size // 2
+    hist = np.zeros(256, dtype=np.int64)
+    frames_seen = 0
+    with input_path.open("rb") as f:
+        for _ in range(num_frames):
+            y_raw = f.read(y_size)
+            uv_raw = f.read(uv_size)
+            if len(y_raw) != y_size or len(uv_raw) != uv_size:
+                break
+            hist += np.bincount(np.frombuffer(y_raw, dtype=np.uint8), minlength=256)
+            frames_seen += 1
+    total = int(hist.sum())
+    if total == 0:
+        raise RuntimeError(f"failed to read any Y samples from {input_path}")
+    nz = np.flatnonzero(hist)
+    below16 = int(hist[:16].sum())
+    in_limited = int(hist[16:236].sum())
+    above235 = int(hist[236:].sum())
+    looks_limited = below16 == 0 and above235 == 0
+    return {
+        "path": str(input_path),
+        "frames_analyzed": int(frames_seen),
+        "y_samples": total,
+        "y_min": int(nz[0]),
+        "y_max": int(nz[-1]),
+        "below_16_count": below16,
+        "below_16_percent": below16 / total * 100.0,
+        "in_16_235_count": in_limited,
+        "in_16_235_percent": in_limited / total * 100.0,
+        "above_235_count": above235,
+        "above_235_percent": above235 / total * 100.0,
+        "looks_limited_range": bool(looks_limited),
+    }
 
 
 def _run(cmd: list[str], cwd: Path | None = None) -> None:
@@ -438,6 +481,58 @@ def libvmaf_metrics(
     return vmaf, ssim
 
 
+def absdiff_y_metrics(
+    *,
+    ffmpeg_bin: str,
+    anchor_video: Path,
+    dpp_video: Path,
+    num_frames: int,
+    work_dir: Path,
+) -> tuple[float, float]:
+    """
+    Compute per-frame absolute luma difference between anchor and DPP encoded videos.
+    Returns:
+      - mean of frame-wise YAVG (0..255)
+      - max of frame-wise YMAX (0..255)
+    """
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-y",
+        "-i",
+        str(anchor_video.resolve()),
+        "-i",
+        str(dpp_video.resolve()),
+        "-frames:v",
+        str(num_frames),
+        "-filter_complex",
+        "[0:v][1:v]blend=all_mode=difference,extractplanes=y,signalstats,metadata=print",
+        "-an",
+        "-f",
+        "null",
+        "-",
+    ]
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=str(work_dir),
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"command failed: {' '.join(cmd)}\n"
+            f"stderr:\n{result.stderr.strip()}"
+        )
+    payload = f"{result.stdout}\n{result.stderr}"
+    yavg_vals = [float(v) for v in re.findall(r"lavfi\.signalstats\.YAVG=([0-9]+(?:\.[0-9]+)?)", payload)]
+    ymax_vals = [float(v) for v in re.findall(r"lavfi\.signalstats\.YMAX=([0-9]+(?:\.[0-9]+)?)", payload)]
+    if not yavg_vals or not ymax_vals:
+        raise RuntimeError("failed to parse absdiff signalstats from ffmpeg output")
+    return float(sum(yavg_vals) / len(yavg_vals)), float(max(ymax_vals))
+
+
 @dataclass(slots=True)
 class RDPoint:
     resolution: str
@@ -579,6 +674,13 @@ def _evaluate_one_task(
         log_name=f"libvmaf_dpp_{task.resolution}_crf{task.crf}.json",
         model=vmaf_model,
     )
+    absdiff_y_mean, absdiff_y_max = absdiff_y_metrics(
+        ffmpeg_bin=ffmpeg_bin,
+        anchor_video=anchor_video,
+        dpp_video=dpp_video,
+        num_frames=num_frames,
+        work_dir=work_dir,
+    )
 
     anchor_rate = anchor_video.stat().st_size * 8.0 / num_frames
     dpp_rate = dpp_video.stat().st_size * 8.0 / num_frames
@@ -599,6 +701,10 @@ def _evaluate_one_task(
         "anchor_ssim": anchor_ssim,
         "dpp_ssim": dpp_ssim,
         "ssim_delta": dpp_ssim - anchor_ssim,
+        "absdiff_y_mean": absdiff_y_mean,
+        "absdiff_y_mean_norm": absdiff_y_mean / 255.0,
+        "absdiff_y_mean_limited_norm": absdiff_y_mean / 219.0,
+        "absdiff_y_max": absdiff_y_max,
     }
 
 
@@ -616,6 +722,10 @@ def _write_per_qp_csv(rows: list[dict[str, object]], output_csv: Path) -> None:
         "anchor_vmaf",
         "dpp_vmaf",
         "vmaf_delta",
+        "absdiff_y_mean",
+        "absdiff_y_mean_norm",
+        "absdiff_y_mean_limited_norm",
+        "absdiff_y_max",
     ]
     with output_csv.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -677,6 +787,21 @@ def main() -> None:
     log("loading checkpoint and building preprocessor")
     preprocessor = load_preprocessor(args.checkpoint, device, args.residual_strength)
     num_frames = resolve_num_frames(args.input_yuv, args.width, args.height, args.num_frames)
+    input_y_range = analyze_yuv_range(args.input_yuv, args.width, args.height, num_frames)
+    log(
+        "input_y_range "
+        f"frames={input_y_range['frames_analyzed']} "
+        f"min={input_y_range['y_min']} max={input_y_range['y_max']} "
+        f"below16={input_y_range['below_16_percent']:.6f}% "
+        f"in16_235={input_y_range['in_16_235_percent']:.6f}% "
+        f"above235={input_y_range['above_235_percent']:.6f}% "
+        f"looks_limited={input_y_range['looks_limited_range']}"
+    )
+    if bool(args.yuv_limited_range) != bool(input_y_range["looks_limited_range"]):
+        log(
+            "WARNING yuv_limited_range flag disagrees with detected Y range: "
+            f"flag={bool(args.yuv_limited_range)} detected={input_y_range['looks_limited_range']}"
+        )
     dpp_input_yuv = args.work_dir / f"{args.input_yuv.stem}_dpp.yuv"
     log(f"creating DPP YUV: {dpp_input_yuv} (frames={num_frames})")
     create_dpp_yuv(
@@ -688,6 +813,16 @@ def main() -> None:
         preprocessor=preprocessor,
         device=device,
         yuv_limited_range=args.yuv_limited_range,
+    )
+    dpp_y_range = analyze_yuv_range(dpp_input_yuv, args.width, args.height, num_frames)
+    log(
+        "dpp_y_range "
+        f"frames={dpp_y_range['frames_analyzed']} "
+        f"min={dpp_y_range['y_min']} max={dpp_y_range['y_max']} "
+        f"below16={dpp_y_range['below_16_percent']:.6f}% "
+        f"in16_235={dpp_y_range['in_16_235_percent']:.6f}% "
+        f"above235={dpp_y_range['above_235_percent']:.6f}% "
+        f"looks_limited={dpp_y_range['looks_limited_range']}"
     )
 
     resolutions = build_resolutions(args.width, args.height, args.heights)
@@ -720,7 +855,8 @@ def main() -> None:
             f"done={task.resolution} crf={task.crf} "
             f"rate_delta={float(row['rate_delta_percent']):+.3f}% "
             f"ssim_delta={float(row['ssim_delta']):+.6f} "
-            f"vmaf_delta={float(row['vmaf_delta']):+.4f}"
+            f"vmaf_delta={float(row['vmaf_delta']):+.4f} "
+            f"absdiff_y_mean={float(row['absdiff_y_mean']):.4f}"
         )
 
     rows: list[dict[str, object]] = []
@@ -874,6 +1010,8 @@ def main() -> None:
         "fps": args.fps,
         "num_frames": num_frames,
         "checkpoint": str(args.checkpoint),
+        "input_y_range_analysis": input_y_range,
+        "dpp_y_range_analysis": dpp_y_range,
         "outputs": {
             "bdrate_json": str(out_summary),
             "per_qp_json": str(out_rows_json),

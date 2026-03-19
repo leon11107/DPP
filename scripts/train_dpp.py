@@ -133,6 +133,7 @@ def run_validation(
     sum_f = 0.0
     sum_r = 0.0
     sum_p = 0.0
+    sum_pre_delta_abs = 0.0
     sum_gamma_eff = 0.0
     sum_ssim_like = 0.0
     with torch.no_grad():
@@ -167,10 +168,12 @@ def run_validation(
                 loss_p = torch.zeros((), device=device)
             loss = loss_f + gamma_effective * loss_p + lambda_rate * loss_r
             batch_size = int(cur_y.shape[0])
+            pre_delta_abs = (pre_y - cur_y).abs().mean()
             sum_total += float(loss.item()) * batch_size
             sum_f += float(loss_f.item()) * batch_size
             sum_r += float(loss_r.item()) * batch_size
             sum_p += float(loss_p.item()) * batch_size
+            sum_pre_delta_abs += float(pre_delta_abs.item()) * batch_size
             sum_gamma_eff += float(gamma_effective) * batch_size
             sum_ssim_like += float((1.0 - loss_f.detach()).item()) * batch_size
             total += batch_size
@@ -180,6 +183,8 @@ def run_validation(
             "loss_fidelity": 0.0,
             "loss_rate": 0.0,
             "loss_perceptual": 0.0,
+            "pre_y_abs_diff_mean": 0.0,
+            "pre_y_abs_diff_u8_mean": 0.0,
             "gamma_effective_mean": 0.0,
             "quality_proxy": 0.0,
             "samples": 0.0,
@@ -189,6 +194,8 @@ def run_validation(
         "loss_fidelity": sum_f / total,
         "loss_rate": sum_r / total,
         "loss_perceptual": sum_p / total,
+        "pre_y_abs_diff_mean": sum_pre_delta_abs / total,
+        "pre_y_abs_diff_u8_mean": (sum_pre_delta_abs / total) * 255.0,
         "gamma_effective_mean": sum_gamma_eff / total,
         "quality_proxy": sum_ssim_like / total,
         "samples": float(total),
@@ -425,6 +432,7 @@ def main() -> None:
                     probs = codec_out.motion.probs.detach()
                     probs_clamped = probs.clamp_min(1e-9)
                     mv_entropy = -(probs_clamped * probs_clamped.log2()).sum(dim=1).mean()
+                    pre_delta_abs = (pre_y.detach() - cur_y.detach()).abs().mean()
                     inter_reference_mae = (
                         (codec_out.motion.predicted.detach() - pre_prev_y.detach()).abs().mean()
                         if pred_mode == "inter"
@@ -448,7 +456,9 @@ def main() -> None:
                         "dpp_pre_mean": _as_float(pre_y.detach().mean()),
                         "dpp_src_mean": _as_float(cur_y.detach().mean()),
                         "dpp_pre_minus_src_mean": _as_float((pre_y.detach() - cur_y.detach()).mean()),
-                        "dpp_pre_minus_src_abs_mean": _as_float((pre_y.detach() - cur_y.detach()).abs().mean()),
+                        "dpp_pre_minus_src_abs_mean": _as_float(pre_delta_abs),
+                        "pre_y_abs_diff_mean": _as_float(pre_delta_abs),
+                        "pre_y_abs_diff_u8_mean": _as_float(pre_delta_abs * 255.0),
                         "mv_predict_src_mae": _as_float((codec_out.motion.predicted.detach() - pre_y.detach()).abs().mean()),
                         "mv_predict_ref_mae": _as_float(inter_reference_mae),
                         "mv_residual_mae": _as_float(codec_out.motion.residual.detach().abs().mean()),
@@ -567,6 +577,8 @@ def main() -> None:
                         "loss_fidelity": float(metrics["loss_fidelity"]),
                         "loss_rate": float(metrics["loss_rate"]),
                         "loss_perceptual": float(metrics["loss_perceptual"]),
+                        "pre_y_abs_diff_mean": float(metrics["pre_y_abs_diff_mean"]),
+                        "pre_y_abs_diff_u8_mean": float(metrics["pre_y_abs_diff_u8_mean"]),
                         "gamma_effective_mean": float(metrics["gamma_effective_mean"]),
                         "quality_proxy": float(metrics["quality_proxy"]),
                         "samples": int(metrics["samples"]),
@@ -574,13 +586,14 @@ def main() -> None:
                     log_fp.write(json.dumps(val_record) + "\n")
                     log_fp.flush()
                     tqdm.write(
-                        "val step={step} total={total:.6f} f={f:.6f} r={r:.6f} p={p:.6f} q={q:.6f}".format(
+                        "val step={step} total={total:.6f} f={f:.6f} r={r:.6f} p={p:.6f} q={q:.6f} pre_u8={pre_u8:.4f}".format(
                             step=step,
                             total=val_record["loss_total"],
                             f=val_record["loss_fidelity"],
                             r=val_record["loss_rate"],
                             p=val_record["loss_perceptual"],
                             q=val_record["quality_proxy"],
+                            pre_u8=val_record["pre_y_abs_diff_u8_mean"],
                         )
                     )
                     random.setstate(py_state)
