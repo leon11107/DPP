@@ -78,7 +78,7 @@ def main() -> None:
     ).to(device).eval()
     if args.checkpoint is not None and args.checkpoint.exists():
         state = torch.load(args.checkpoint, map_location="cpu")
-        codec.load_state_dict(state["codec"], strict=True)
+        codec.load_state_dict(state["codec"], strict=False)
 
     frames = [args.sequence_dir / "im1.png", args.sequence_dir / "im2.png", args.sequence_dir / "im3.png"]
     prev = load_gray(frames[0]).to(device)

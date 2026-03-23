@@ -23,12 +23,12 @@ if [[ "${QUIET:-0}" == "1" ]]; then
 fi
 
 "${PYTHON_BIN}" tests/eval_paper42_rd.py \
-  --input-yuv artifacts/paper42_inputs/blue_sky_1080p25_100f.yuv \
+  --input-yuv ori/crowd_run_1080p50.yuv \
   --width 1920 \
   --height 1080 \
-  --fps 25 \
+  --fps 50 \
   --num-frames 100 \
-  --checkpoint artifacts/dpp_40000_residual_val_20260319_1023.pt \
+  --checkpoint artifacts/dpp_40000_residual_val_20260319_1734.pt \
   --work-dir artifacts/paper42_eval_tests \
   --out-prefix default \
   --crfs 18 22 26 30 34 38 42 \

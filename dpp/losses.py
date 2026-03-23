@@ -101,6 +101,20 @@ def fidelity_loss(
     return alpha * l1 + beta * metric_loss
 
 
-def perceptual_loss(perceptual_mos: torch.Tensor) -> torch.Tensor:
-    # Non-negative variant requested by experiment: maximize MOS via (5 - MOS).
-    return (5.0 - perceptual_mos).clamp_min(0.0).mean()
+def perceptual_loss(
+    perceptual_mos: torch.Tensor,
+    *,
+    reference_mos: torch.Tensor | None = None,
+    mode: str = "absolute_mos",
+    margin: float = 0.0,
+) -> torch.Tensor:
+    if mode == "absolute_mos":
+        # Legacy behavior: maximize absolute MOS of the reconstructed frame.
+        return (5.0 - perceptual_mos).clamp_min(0.0).mean()
+    if reference_mos is None:
+        raise ValueError(f"perceptual mode '{mode}' requires reference_mos")
+    if mode == "relative_mos":
+        return (reference_mos.detach() - perceptual_mos).mean()
+    if mode == "relative_mos_hinge":
+        return torch.relu(reference_mos.detach() + float(margin) - perceptual_mos).mean()
+    raise ValueError(f"unsupported perceptual mode: {mode}")

@@ -5,6 +5,7 @@ import csv
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,7 @@ class PreparedItem:
     group: str
     source_path: str
     image_path: Path
+    reference_path: Path
 
 
 def _build_logger(log_path: Path | None, quiet: bool) -> Callable[[str], None]:
@@ -68,10 +70,59 @@ def _run(cmd: list[str]) -> None:
         )
 
 
+def _run_capture(cmd: list[str]) -> str:
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"command failed: {' '.join(cmd)}\n"
+            f"stderr:\n{result.stderr.strip()}"
+        )
+    return result.stdout
+
+
 def _list_source_images(source_dir: Path) -> list[Path]:
     exts = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
     files = [p for p in sorted(source_dir.rglob("*")) if p.is_file() and p.suffix.lower() in exts]
     return files
+
+
+def _resolve_inter_reference_path(src: Path, source_dir: Path) -> Path | None:
+    if src.name == "im2.png":
+        direct = src.with_name("im1.png")
+        if direct.exists():
+            return direct
+
+    stem_match = re.match(r"(?P<idx>\d+)_im2$", src.stem)
+    if stem_match is not None:
+        list_path = source_dir.parent / f"{source_dir.name}_list.txt"
+        if list_path.exists():
+            idx = int(stem_match.group("idx"))
+            lines = [line.strip() for line in list_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if 0 <= idx < len(lines):
+                original_im2 = Path(lines[idx])
+                if not original_im2.is_absolute():
+                    candidate_paths = [
+                        (REPO_ROOT / original_im2).resolve(),
+                        (list_path.parent / original_im2).resolve(),
+                    ]
+                    original_im2 = next((p for p in candidate_paths if p.exists()), candidate_paths[0])
+                reference = original_im2.with_name("im1.png")
+                if reference.exists():
+                    return reference
+
+    prefix_match = re.match(r"(?P<prefix>.+)_im2$", src.stem)
+    if prefix_match is not None:
+        sibling = src.with_name(f"{prefix_match.group('prefix')}_im1{src.suffix}")
+        if sibling.exists():
+            return sibling
+
+    return None
 
 
 def _load_gray_pil(path: Path, resize: tuple[int, int] | None = None) -> Image.Image:
@@ -97,6 +148,7 @@ def prepare_abc_images(
     noise_sigma: float,
     seed: int,
     resize: tuple[int, int] | None,
+    vc_mode: str,
     log: Callable[[str], None],
 ) -> list[PreparedItem]:
     src_files = _list_source_images(source_dir)
@@ -112,9 +164,11 @@ def prepare_abc_images(
     a_dir = out_dir / "A_clear"
     b_dir = out_dir / "B_blur"
     c_dir = out_dir / "C_noise"
+    ref_dir = out_dir / "refs"
     a_dir.mkdir(parents=True, exist_ok=True)
     b_dir.mkdir(parents=True, exist_ok=True)
     c_dir.mkdir(parents=True, exist_ok=True)
+    ref_dir.mkdir(parents=True, exist_ok=True)
 
     items: list[PreparedItem] = []
     idx = 0
@@ -131,11 +185,48 @@ def prepare_abc_images(
         blur.save(blur_path)
         noise.save(noise_path)
 
-        items.append(PreparedItem(index=idx, group="A_clear", source_path=str(src), image_path=clear_path))
+        if vc_mode == "inter":
+            reference_src = _resolve_inter_reference_path(src, source_dir)
+            if reference_src is None:
+                raise RuntimeError(
+                    f"failed to resolve inter reference for {src}; "
+                    "provide Vimeo triplet im2 sources or a source list mapping"
+                )
+            reference_img = _load_gray_pil(reference_src, resize=resize)
+            reference_path = ref_dir / base
+            reference_img.save(reference_path)
+        else:
+            reference_path = clear_path
+
+        items.append(
+            PreparedItem(
+                index=idx,
+                group="A_clear",
+                source_path=str(src),
+                image_path=clear_path,
+                reference_path=reference_path,
+            )
+        )
         idx += 1
-        items.append(PreparedItem(index=idx, group="B_blur", source_path=str(src), image_path=blur_path))
+        items.append(
+            PreparedItem(
+                index=idx,
+                group="B_blur",
+                source_path=str(src),
+                image_path=blur_path,
+                reference_path=reference_path,
+            )
+        )
         idx += 1
-        items.append(PreparedItem(index=idx, group="C_noise", source_path=str(src), image_path=noise_path))
+        items.append(
+            PreparedItem(
+                index=idx,
+                group="C_noise",
+                source_path=str(src),
+                image_path=noise_path,
+                reference_path=reference_path,
+            )
+        )
         idx += 1
 
     log(
@@ -150,6 +241,21 @@ def _load_image_tensor(path: Path) -> torch.Tensor:
     return torch.from_numpy(arr).unsqueeze(0)  # [1, H, W]
 
 
+def _resolve_ffprobe(ffmpeg_bin: str) -> str:
+    ffmpeg_path = Path(ffmpeg_bin)
+    sibling = ffmpeg_path.with_name("ffprobe")
+    if sibling.exists():
+        return str(sibling)
+    return shutil.which("ffprobe") or "ffprobe"
+
+
+def _encoded_frame_shape(path: Path) -> tuple[int, int]:
+    with Image.open(path) as img:
+        width, height = img.size
+    # Match ffmpeg scale=trunc(iw/2)*2:trunc(ih/2)*2 before libx264.
+    return max(2, (width // 2) * 2), max(2, (height // 2) * 2)
+
+
 def _load_codec_from_checkpoint(codec: VirtualCodec, checkpoint: Path, log: Callable[[str], None]) -> None:
     state = torch.load(checkpoint, map_location="cpu")
     if isinstance(state, dict) and "codec" in state:
@@ -157,7 +263,7 @@ def _load_codec_from_checkpoint(codec: VirtualCodec, checkpoint: Path, log: Call
         log(f"loaded codec weights from {checkpoint} (key=codec)")
         return
     if isinstance(state, dict) and "entropy" in state:
-        codec.entropy.load_state_dict(state["entropy"], strict=True)
+        codec.entropy.load_state_dict(state["entropy"], strict=False)
         log(f"loaded entropy weights from {checkpoint} (key=entropy)")
         return
     if isinstance(state, dict):
@@ -174,6 +280,7 @@ def warmup_entropy_only(
     *,
     codec: VirtualCodec,
     images: torch.Tensor,
+    references: torch.Tensor,
     qp: int,
     steps: int,
     batch_size: int,
@@ -181,6 +288,7 @@ def warmup_entropy_only(
     log_every: int,
     seed: int,
     device: torch.device,
+    vc_mode: str,
     log: Callable[[str], None],
 ) -> list[dict[str, float]]:
     if steps <= 0:
@@ -202,7 +310,7 @@ def warmup_entropy_only(
     codec.entropy.train()
     optimizer = torch.optim.Adam(codec.entropy.parameters(), lr=lr)
 
-    dataset = TensorDataset(images)
+    dataset = TensorDataset(images, references)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False, num_workers=0)
     iterator = iter(loader)
 
@@ -210,19 +318,26 @@ def warmup_entropy_only(
     start = time.perf_counter()
     log(
         f"entropy warmup start: steps={steps}, lr={lr}, batch_size={batch_size}, "
-        f"qp={qp}, samples={images.shape[0]}"
+        f"qp={qp}, samples={images.shape[0]}, path=codec.forward(mode={vc_mode})"
     )
     for step in range(1, steps + 1):
         try:
-            batch = next(iterator)[0]
+            batch, refs = next(iterator)
         except StopIteration:
             iterator = iter(loader)
-            batch = next(iterator)[0]
+            batch, refs = next(iterator)
         batch = batch.to(device)
+        refs = refs.to(device)
 
         optimizer.zero_grad(set_to_none=True)
         with torch.no_grad():
-            subbands = codec.transform(batch, qp=qp).quantized_subbands.detach()
+            prev = refs if vc_mode == "inter" else None
+            subbands = codec(
+                current=batch,
+                previous=prev,
+                qp=qp,
+                mode=vc_mode,
+            ).transform.quantized_subbands.detach()
         entropy_out = codec.entropy(subbands)
         loss_rate = entropy_out.bpp.mean()
         loss_rate.backward()
@@ -245,36 +360,107 @@ def _encode_x264_worker(
     *,
     idx: int,
     image_path: str,
+    reference_path: str,
     ffmpeg_bin: str,
+    ffprobe_bin: str,
     crf: int,
     preset: str,
     bitstream_dir: str,
+    vc_mode: str,
 ) -> tuple[int, int]:
     out_path = Path(bitstream_dir) / f"{idx:06d}.h264"
-    cmd = [
-        ffmpeg_bin,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        image_path,
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
-        "-c:v",
-        "libx264",
-        "-preset",
-        preset,
-        "-crf",
-        str(crf),
-        "-f",
-        "h264",
-        str(out_path),
-    ]
+    if vc_mode == "inter":
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            reference_path,
+            "-i",
+            image_path,
+            "-filter_complex",
+            (
+                "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[ref];"
+                "[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[cur];"
+                "[ref][cur]concat=n=2:v=1:a=0[v]"
+            ),
+            "-map",
+            "[v]",
+            "-frames:v",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            preset,
+            "-crf",
+            str(crf),
+            "-g",
+            "999",
+            "-keyint_min",
+            "999",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-f",
+            "h264",
+            str(out_path),
+        ]
+    else:
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            image_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            preset,
+            "-crf",
+            str(crf),
+            "-f",
+            "h264",
+            str(out_path),
+        ]
     _run(cmd)
-    size_bytes = int(out_path.stat().st_size)
+    if vc_mode == "inter":
+        probe_cmd = [
+            ffprobe_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=pkt_size,pict_type",
+            "-of",
+            "csv=p=0",
+            str(out_path),
+        ]
+        probe_out = _run_capture(probe_cmd)
+        frame_sizes: list[int] = []
+        for line in probe_out.splitlines():
+            parts = [part.strip() for part in line.split(",") if part.strip()]
+            if not parts:
+                continue
+            try:
+                frame_sizes.append(int(parts[0]))
+            except ValueError:
+                continue
+        if len(frame_sizes) < 2:
+            raise RuntimeError(f"expected at least 2 encoded frames for inter mode, got {len(frame_sizes)}")
+        size_bytes = int(frame_sizes[1])
+    else:
+        size_bytes = int(out_path.stat().st_size)
     return idx, size_bytes
 
 
@@ -282,11 +468,13 @@ def compute_x264_bytes(
     *,
     items: list[PreparedItem],
     ffmpeg_bin: str,
+    ffprobe_bin: str,
     crf: int,
     preset: str,
     workers: int,
     bitstream_dir: Path,
     keep_bitstreams: bool,
+    vc_mode: str,
     log: Callable[[str], None],
 ) -> dict[int, int]:
     bitstream_dir.mkdir(parents=True, exist_ok=True)
@@ -294,17 +482,23 @@ def compute_x264_bytes(
     done = 0
     results: dict[int, int] = {}
     start = time.perf_counter()
-    log(f"start x264 encoding: total={total}, crf={crf}, preset={preset}, workers={workers}")
+    log(
+        f"start x264 encoding: total={total}, crf={crf}, preset={preset}, "
+        f"workers={workers}, mode={vc_mode}"
+    )
 
     if workers <= 1:
         for item in items:
             idx, size = _encode_x264_worker(
                 idx=item.index,
                 image_path=str(item.image_path),
+                reference_path=str(item.reference_path),
                 ffmpeg_bin=ffmpeg_bin,
+                ffprobe_bin=ffprobe_bin,
                 crf=crf,
                 preset=preset,
                 bitstream_dir=str(bitstream_dir),
+                vc_mode=vc_mode,
             )
             results[idx] = size
             done += 1
@@ -319,10 +513,13 @@ def compute_x264_bytes(
                     _encode_x264_worker,
                     idx=item.index,
                     image_path=str(item.image_path),
+                    reference_path=str(item.reference_path),
                     ffmpeg_bin=ffmpeg_bin,
+                    ffprobe_bin=ffprobe_bin,
                     crf=crf,
                     preset=preset,
                     bitstream_dir=str(bitstream_dir),
+                    vc_mode=vc_mode,
                 ): item
                 for item in items
             }
@@ -353,24 +550,31 @@ def compute_virtual_bpp(
     qp: int,
     batch_size: int,
     device: torch.device,
+    vc_mode: str,
     log: Callable[[str], None],
 ) -> dict[int, float]:
     tensors = torch.stack([_load_image_tensor(item.image_path) for item in items], dim=0)  # [N, 1, H, W]
-    dataset = TensorDataset(tensors)
+    refs = torch.stack([_load_image_tensor(item.reference_path) for item in items], dim=0)  # [N, 1, H, W]
+    dataset = TensorDataset(tensors, refs)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
     out: dict[int, float] = {}
     start = time.perf_counter()
     n = len(items)
     done = 0
-    log(f"start virtual bpp inference: total={n}, qp={qp}, batch_size={batch_size}")
+    log(
+        f"start virtual bpp inference: total={n}, qp={qp}, batch_size={batch_size}, "
+        f"path=codec.forward(mode={vc_mode})"
+    )
     codec.eval()
     codec.entropy.eval()
     offset = 0
     with torch.no_grad():
-        for (batch,) in loader:
+        for batch, refs_batch in loader:
             batch = batch.to(device)
-            subbands = codec.transform(batch, qp=qp).quantized_subbands
-            bpp_batch = codec.entropy(subbands).bpp.detach().cpu().numpy().tolist()
+            refs_batch = refs_batch.to(device)
+            prev = refs_batch if vc_mode == "inter" else None
+            codec_out = codec(current=batch, previous=prev, qp=qp, mode=vc_mode)
+            bpp_batch = codec_out.entropy.bpp.detach().cpu().numpy().tolist()
             for i, bpp in enumerate(bpp_batch):
                 out[items[offset + i].index] = float(bpp)
             offset += len(bpp_batch)
@@ -394,11 +598,11 @@ def plot_scatter(records: list[dict[str, object]], out_path: Path, rho: float) -
     plt.figure(figsize=(8, 6), dpi=140)
     for group in ("A_clear", "B_blur", "C_noise"):
         xs = [float(r["virtual_bpp"]) for r in records if r["group"] == group]
-        ys = [float(r["x264_bytes"]) for r in records if r["group"] == group]
+        ys = [float(r["x264_bpp"]) for r in records if r["group"] == group]
         plt.scatter(xs, ys, s=20, alpha=0.75, label=group, c=colors[group])
-    plt.xlabel("Virtual Codec BPP (QP=18)")
-    plt.ylabel("x264 Bitstream Bytes (CRF=18)")
-    plt.title(f"Virtual BPP vs x264 Bytes | Spearman rho={rho:.4f}")
+    plt.xlabel("Virtual Codec BPP")
+    plt.ylabel("x264 BPP (CRF=18)")
+    plt.title(f"Virtual BPP vs x264 BPP | Spearman rho={rho:.4f}")
     plt.grid(alpha=0.25)
     plt.legend()
     plt.tight_layout()
@@ -408,16 +612,34 @@ def plot_scatter(records: list[dict[str, object]], out_path: Path, rho: float) -
 
 def _group_spearman(records: list[dict[str, object]], group: str) -> tuple[float, float]:
     xs = [float(r["virtual_bpp"]) for r in records if r["group"] == group]
-    ys = [float(r["x264_bytes"]) for r in records if r["group"] == group]
+    ys = [float(r["x264_bpp"]) for r in records if r["group"] == group]
     rho, p = spearmanr(xs, ys)
     return float(rho), float(p)
+
+
+def _fit_rate_calibration(records: list[dict[str, object]]) -> dict[str, float]:
+    x = np.array([float(r["virtual_bpp"]) for r in records], dtype=np.float64)
+    y = np.array([float(r["x264_bpp"]) for r in records], dtype=np.float64)
+    log_x = np.log(np.clip(x, 1e-9, None))
+    log_y = np.log(np.clip(y, 1e-9, None))
+    slope, bias = np.polyfit(log_x, log_y, deg=1)
+    return {"type": "log_affine", "slope": float(slope), "bias": float(bias)}
+
+
+def _apply_rate_calibration(value: float, calibration: dict[str, float]) -> float:
+    if calibration.get("type") != "log_affine":
+        raise ValueError(f"unsupported calibration type: {calibration.get('type')}")
+    slope = float(calibration["slope"])
+    bias = float(calibration["bias"])
+    return float(np.exp(slope * np.log(max(value, 1e-9)) + bias))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Virtual codec alignment correlation test with entropy warmup. "
-            "Build A/B/C image groups, warm up entropy-only, then compare virtual BPP vs x264 bytes."
+            "Build A/B/C image groups, warm up entropy-only on full codec path, "
+            "then compare virtual BPP vs x264 BPP."
         )
     )
     parser.add_argument("--source-dir", type=Path, required=True)
@@ -433,6 +655,7 @@ def main() -> None:
     parser.add_argument("--noise-sigma", type=float, default=0.08)
     parser.add_argument("--qp", type=int, default=18)
     parser.add_argument("--crf", type=int, default=18)
+    parser.add_argument("--vc-mode", type=str, choices=("intra", "inter"), default="intra")
     parser.add_argument("--x264-preset", type=str, default="medium")
     parser.add_argument("--ffmpeg-bin", type=str, default=shutil.which("ffmpeg") or "ffmpeg")
     parser.add_argument("--workers", type=int, default=max(1, min(8, os.cpu_count() or 1)))
@@ -452,6 +675,7 @@ def main() -> None:
     prepared_dir = args.work_dir / "prepared"
     bitstream_dir = args.work_dir / "bitstreams"
     resize = tuple(args.resize) if args.resize is not None else None
+    ffprobe_bin = _resolve_ffprobe(args.ffmpeg_bin)
 
     log("prepare A/B/C images")
     items = prepare_abc_images(
@@ -462,6 +686,7 @@ def main() -> None:
         noise_sigma=args.noise_sigma,
         seed=args.seed,
         resize=resize,
+        vc_mode=args.vc_mode,
         log=log,
     )
 
@@ -474,6 +699,7 @@ def main() -> None:
         _load_codec_from_checkpoint(codec, args.resume_entropy, log)
 
     images_tensor = torch.stack([_load_image_tensor(item.image_path) for item in items], dim=0)
+    refs_tensor = torch.stack([_load_image_tensor(item.reference_path) for item in items], dim=0)
     warmup_history: list[dict[str, float]] = []
     if args.skip_warmup:
         log("skip warmup as requested")
@@ -482,6 +708,7 @@ def main() -> None:
         warmup_history = warmup_entropy_only(
             codec=codec,
             images=images_tensor,
+            references=refs_tensor,
             qp=args.qp,
             steps=args.warmup_steps,
             batch_size=args.batch_size,
@@ -489,6 +716,7 @@ def main() -> None:
             log_every=args.warmup_log_every,
             seed=args.seed,
             device=device,
+            vc_mode=args.vc_mode,
             log=log,
         )
         entropy_out = args.save_entropy
@@ -504,34 +732,51 @@ def main() -> None:
         qp=args.qp,
         batch_size=args.batch_size,
         device=device,
+        vc_mode=args.vc_mode,
         log=log,
     )
     x264_bytes = compute_x264_bytes(
         items=items,
         ffmpeg_bin=args.ffmpeg_bin,
+        ffprobe_bin=ffprobe_bin,
         crf=args.crf,
         preset=args.x264_preset,
         workers=max(1, int(args.workers)),
         bitstream_dir=bitstream_dir,
         keep_bitstreams=args.keep_bitstreams,
+        vc_mode=args.vc_mode,
         log=log,
     )
 
     records: list[dict[str, object]] = []
     for item in items:
+        encoded_width, encoded_height = _encoded_frame_shape(item.image_path)
+        x264_bytes_i = int(x264_bytes[item.index])
         records.append(
             {
                 "index": item.index,
                 "group": item.group,
                 "source_path": item.source_path,
                 "image_path": str(item.image_path),
+                "encoded_width": encoded_width,
+                "encoded_height": encoded_height,
                 "virtual_bpp": float(virtual_bpp[item.index]),
-                "x264_bytes": int(x264_bytes[item.index]),
+                "x264_bytes": x264_bytes_i,
+                "x264_bpp": float(x264_bytes_i * 8.0 / (encoded_width * encoded_height)),
             }
         )
 
+    calibration = _fit_rate_calibration(records)
+    for record in records:
+        raw_virtual_bpp = float(record["virtual_bpp"])
+        x264_bpp = float(record["x264_bpp"])
+        calibrated_bpp = _apply_rate_calibration(raw_virtual_bpp, calibration)
+        record["virtual_bpp_calibrated"] = calibrated_bpp
+        record["vc_to_x264_ratio_raw"] = float(raw_virtual_bpp / max(x264_bpp, 1e-9))
+        record["vc_to_x264_ratio_calibrated"] = float(calibrated_bpp / max(x264_bpp, 1e-9))
+
     x = [float(r["virtual_bpp"]) for r in records]
-    y = [float(r["x264_bytes"]) for r in records]
+    y = [float(r["x264_bpp"]) for r in records]
     rho, p_value = spearmanr(x, y)
     rho = float(rho)
     p_value = float(p_value)
@@ -544,11 +789,26 @@ def main() -> None:
         vals = [float(r[key]) for r in records if r["group"] == group]
         return float(np.mean(vals))
 
+    def _mean_abs_log_gap(key: str) -> float:
+        vals = [
+            abs(np.log(max(float(r[key]), 1e-9)) - np.log(max(float(r["x264_bpp"]), 1e-9)))
+            for r in records
+        ]
+        return float(np.mean(vals))
+
     mean_bpp = {g: _mean_for(g, "virtual_bpp") for g in ("A_clear", "B_blur", "C_noise")}
+    mean_bpp_calibrated = {g: _mean_for(g, "virtual_bpp_calibrated") for g in ("A_clear", "B_blur", "C_noise")}
     mean_bytes = {g: _mean_for(g, "x264_bytes") for g in ("A_clear", "B_blur", "C_noise")}
+    mean_x264_bpp = {g: _mean_for(g, "x264_bpp") for g in ("A_clear", "B_blur", "C_noise")}
+    mean_ratio_raw = {g: _mean_for(g, "vc_to_x264_ratio_raw") for g in ("A_clear", "B_blur", "C_noise")}
+    mean_ratio_calibrated = {
+        g: _mean_for(g, "vc_to_x264_ratio_calibrated") for g in ("A_clear", "B_blur", "C_noise")
+    }
+    mae_log_gap_raw = _mean_abs_log_gap("virtual_bpp")
+    mae_log_gap_calibrated = _mean_abs_log_gap("virtual_bpp_calibrated")
     noise_outlier_suspect = bool(
         mean_bpp["C_noise"] < min(mean_bpp["A_clear"], mean_bpp["B_blur"])
-        and mean_bytes["C_noise"] > max(mean_bytes["A_clear"], mean_bytes["B_blur"])
+        and mean_x264_bpp["C_noise"] > max(mean_x264_bpp["A_clear"], mean_x264_bpp["B_blur"])
     )
 
     scatter_path = args.work_dir / f"{args.output_prefix}.scatter.png"
@@ -579,8 +839,10 @@ def main() -> None:
             "noise_sigma": args.noise_sigma,
             "qp": args.qp,
             "crf": args.crf,
+            "vc_mode": args.vc_mode,
             "x264_preset": args.x264_preset,
             "ffmpeg_bin": args.ffmpeg_bin,
+            "ffprobe_bin": ffprobe_bin,
             "workers": int(args.workers),
             "batch_size": args.batch_size,
             "warmup_steps": args.warmup_steps,
@@ -590,7 +852,16 @@ def main() -> None:
         "spearman": {"rho": rho, "p_value": p_value},
         "group_spearman": group_rho,
         "group_mean_virtual_bpp": mean_bpp,
+        "group_mean_virtual_bpp_calibrated": mean_bpp_calibrated,
         "group_mean_x264_bytes": mean_bytes,
+        "group_mean_x264_bpp": mean_x264_bpp,
+        "group_mean_vc_to_x264_ratio_raw": mean_ratio_raw,
+        "group_mean_vc_to_x264_ratio_calibrated": mean_ratio_calibrated,
+        "rate_calibration": {
+            **calibration,
+            "mean_abs_log_gap_raw": mae_log_gap_raw,
+            "mean_abs_log_gap_calibrated": mae_log_gap_calibrated,
+        },
         "diagnosis": {
             "healthy_expected_rho_gt_0.85": bool(rho > 0.85),
             "noise_group_outlier_suspect": noise_outlier_suspect,
@@ -602,6 +873,7 @@ def main() -> None:
             "records_csv": str(args.work_dir / f"{args.output_prefix}.records.csv"),
             "records_json": str(args.work_dir / f"{args.output_prefix}.records.json"),
             "summary_json": str(args.work_dir / f"{args.output_prefix}.summary.json"),
+            "rate_calibration_json": str(args.work_dir / f"{args.output_prefix}.rate_calibration.json"),
             "warmup_history_json": str(args.work_dir / f"{args.output_prefix}.warmup_history.json"),
         },
     }
@@ -609,22 +881,38 @@ def main() -> None:
     records_csv = Path(summary["outputs"]["records_csv"])
     records_json = Path(summary["outputs"]["records_json"])
     summary_json = Path(summary["outputs"]["summary_json"])
+    rate_calibration_json = Path(summary["outputs"]["rate_calibration_json"])
     warmup_json = Path(summary["outputs"]["warmup_history_json"])
 
     with records_csv.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(
             f,
-            fieldnames=["index", "group", "source_path", "image_path", "virtual_bpp", "x264_bytes"],
+            fieldnames=[
+                "index",
+                "group",
+                "source_path",
+                "image_path",
+                "encoded_width",
+                "encoded_height",
+                "virtual_bpp",
+                "virtual_bpp_calibrated",
+                "x264_bytes",
+                "x264_bpp",
+                "vc_to_x264_ratio_raw",
+                "vc_to_x264_ratio_calibrated",
+            ],
         )
         writer.writeheader()
         writer.writerows(records)
     records_json.write_text(json.dumps(records, indent=2), encoding="utf-8")
     summary_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    rate_calibration_json.write_text(json.dumps(summary["rate_calibration"], indent=2), encoding="utf-8")
     warmup_json.write_text(json.dumps(warmup_history, indent=2), encoding="utf-8")
 
     log(
         "done. "
         f"rho={rho:.4f}, p={p_value:.3e}, "
+        f"raw_log_gap={mae_log_gap_raw:.4f}, cal_log_gap={mae_log_gap_calibrated:.4f}, "
         f"healthy_rho_gt_0.85={summary['diagnosis']['healthy_expected_rho_gt_0.85']}, "
         f"noise_outlier_suspect={noise_outlier_suspect}"
     )

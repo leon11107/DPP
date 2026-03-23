@@ -7,7 +7,12 @@ from torch import nn
 class DPPPreprocessor(nn.Module):
     """Paper-inspired luminance preprocessor from the SPIE preprint."""
 
-    def __init__(self, residual_mode: bool = True, residual_strength: float = 1.0) -> None:
+    def __init__(
+        self,
+        residual_mode: bool = True,
+        residual_strength: float = 1.0,
+        final_init_std: float = 1e-3,
+    ) -> None:
         super().__init__()
         dilations = (1, 1, 2, 4, 8, 1)
         channels = (1, 16, 16, 16, 16, 16, 1)
@@ -29,8 +34,12 @@ class DPPPreprocessor(nn.Module):
         self.net = nn.Sequential(*layers)
         self.residual_mode = residual_mode
         self.residual_strength = float(residual_strength)
+        self.final_init_std = float(final_init_std)
         final_conv = next(module for module in reversed(self.net) if isinstance(module, nn.Conv2d))
-        nn.init.zeros_(final_conv.weight)
+        if self.final_init_std > 0.0:
+            nn.init.normal_(final_conv.weight, mean=0.0, std=self.final_init_std)
+        else:
+            nn.init.zeros_(final_conv.weight)
         nn.init.zeros_(final_conv.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

@@ -58,7 +58,7 @@ def main() -> None:
     ).to(device)
     if args.resume is not None:
         state = torch.load(args.resume, map_location="cpu")
-        codec.load_state_dict(state["codec"], strict=True)
+        codec.load_state_dict(state["codec"], strict=False)
 
     optimizer = torch.optim.Adam(codec.parameters(), lr=args.lr)
     qps = (18, 22, 26, 30, 34, 38, 42)

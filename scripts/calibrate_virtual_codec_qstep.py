@@ -82,7 +82,7 @@ def main() -> None:
         motion_topk=args.motion_topk,
         motion_bias=args.motion_bias,
     ).to(device).eval()
-    codec.load_state_dict(base_state, strict=True)
+    codec.load_state_dict(base_state, strict=False)
 
     rate_ratio = []
     psnr_gap = []

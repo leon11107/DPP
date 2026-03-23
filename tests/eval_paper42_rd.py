@@ -219,7 +219,7 @@ def _encode_yuv420_with_x264(
     ffprobe_bin: str,
     input_path: Path,
     output_path: Path,
-    crf: int,
+    crf: int | None,
     width: int,
     height: int,
     fps: int,
@@ -229,11 +229,19 @@ def _encode_yuv420_with_x264(
     threads: int,
     out_width: int,
     out_height: int,
+    rc_mode: str = "crf",
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_output = output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
     if tmp_output.exists():
         tmp_output.unlink()
+    if rc_mode not in {"crf", "qp"}:
+        raise ValueError(f"unsupported rc_mode: {rc_mode}")
+
+    quality_flag = "-crf" if rc_mode == "crf" else "-qp"
+    if crf is None:
+        raise ValueError("quality value must be provided")
+
     cmd = [
         ffmpeg_bin,
         "-y",
@@ -257,7 +265,7 @@ def _encode_yuv420_with_x264(
         str(threads),
         "-preset",
         preset,
-        "-crf",
+        quality_flag,
         str(crf),
         "-refs",
         "5",
